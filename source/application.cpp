@@ -1,6 +1,7 @@
 #include "application.hpp"
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <fstream>
@@ -18,7 +19,26 @@ namespace {
 struct Vertex {
 	glm::vec3 position;
 	glm::vec3 color;
+	glm::vec3 normal{};
 };
+
+// В std140 проще держать параметры блоками по 16 байт.
+struct alignas(16) SceneUniform {
+	glm::mat4 model;
+	glm::mat4 view_projection;
+	glm::mat4 normal_matrix;
+	glm::vec4 camera_position;
+	glm::vec4 light_direction;
+	glm::vec4 light_color_intensity;
+	glm::vec4 ambient_color_intensity;
+	glm::vec4 albedo;
+	glm::vec4 specular_shininess;
+};
+
+static_assert(sizeof(glm::mat4) == 64 && sizeof(glm::vec4) == 16);
+static_assert(offsetof(SceneUniform, camera_position) == 192);
+static_assert(offsetof(SceneUniform, specular_shininess) == 272);
+static_assert(sizeof(SceneUniform) == 288);
 
 // Размеры: 2 x 1.5 x 1.
 const std::array<glm::vec3, 8> corners = {{
@@ -42,7 +62,7 @@ const std::array<glm::vec3, 6> face_colors = {{
 }};
 
 // Дубли углов нужны для разных цветов граней.
-const std::array<Vertex, 24> vertices = {{
+std::array<Vertex, 24> vertices = {{
 	{ corners[0], face_colors[0] }, { corners[3], face_colors[0] },
 	{ corners[2], face_colors[0] }, { corners[1], face_colors[0] },
 	{ corners[4], face_colors[1] }, { corners[5], face_colors[1] },
@@ -70,6 +90,12 @@ VkBuffer vertex_buffer = VK_NULL_HANDLE;
 VkBuffer index_buffer = VK_NULL_HANDLE;
 VmaAllocation vertex_allocation = nullptr;
 VmaAllocation index_allocation = nullptr;
+VkBuffer uniform_buffer = VK_NULL_HANDLE;
+VmaAllocation uniform_allocation = nullptr;
+void* uniform_mapped = nullptr;
+VkDescriptorSetLayout descriptor_layout = VK_NULL_HANDLE;
+VkDescriptorPool descriptor_pool = VK_NULL_HANDLE;
+VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
 VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
 VkPipeline pipeline = VK_NULL_HANDLE;
 
@@ -77,6 +103,37 @@ glm::vec3 position(0.0f);
 glm::vec3 rotation_degrees(0.0f);
 glm::vec3 scale(1.0f);
 int projection_type = 0;
+
+const glm::vec3 default_camera_position(4, 3, 5);
+const glm::vec3 default_camera_direction = glm::normalize(-default_camera_position);
+const float default_yaw = glm::degrees(std::atan2(default_camera_direction.z,
+												 default_camera_direction.x));
+const float default_pitch = glm::degrees(std::asin(default_camera_direction.y));
+glm::vec3 camera_position = default_camera_position;
+float camera_yaw = default_yaw;
+float camera_pitch = default_pitch;
+float camera_fov = 45.0f;
+float ortho_half_height = 2.5f;
+
+glm::vec3 light_direction(-0.5f, -1.0f, -0.8f);
+glm::vec3 light_color(1.0f);
+float light_intensity = 1.0f;
+glm::vec3 ambient_color(1.0f);
+float ambient_intensity = 0.15f;
+glm::vec3 albedo(1.0f);
+glm::vec3 specular_color(0.5f);
+float shininess = 32.0f;
+
+void generateNormals() {
+	for (size_t face = 0; face < vertices.size(); face += 4) {
+		const glm::vec3 edge1 = vertices[face + 1].position - vertices[face].position;
+		const glm::vec3 edge2 = vertices[face + 2].position - vertices[face].position;
+		const glm::vec3 normal = glm::normalize(glm::cross(edge1, edge2));
+		for (size_t corner = 0; corner < 4; ++corner) {
+			vertices[face + corner].normal = normal;
+		}
+	}
+}
 
 bool checkResult(VkResult result, const char* operation) {
 	if (result == VK_SUCCESS) {
@@ -87,7 +144,7 @@ bool checkResult(VkResult result, const char* operation) {
 }
 
 bool createBuffer(const void* data, VkDeviceSize size, VkBufferUsageFlags usage,
-				  VkBuffer& buffer, VmaAllocation& allocation) {
+				  VkBuffer& buffer, VmaAllocation& allocation, void** mapped_data = nullptr) {
 	const auto& context = graphics::internal::context;
 	const VkBufferCreateInfo buffer_info = {
 		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -106,10 +163,75 @@ bool createBuffer(const void* data, VkDeviceSize size, VkBufferUsageFlags usage,
 									 &buffer, &allocation, &mapped), "vmaCreateBuffer")) {
 		return false;
 	}
-	std::memcpy(mapped.pMappedData, data, static_cast<size_t>(size));
-	// Без flush GPU может не увидеть запись.
-	return checkResult(vmaFlushAllocation(context.allocator, allocation, 0, size),
-					   "vmaFlushAllocation");
+	if (mapped_data != nullptr) {
+		*mapped_data = mapped.pMappedData;
+	}
+	if (data != nullptr) {
+		std::memcpy(mapped.pMappedData, data, static_cast<size_t>(size));
+		// Без flush GPU может не увидеть запись.
+		return checkResult(vmaFlushAllocation(context.allocator, allocation, 0, size),
+						   "vmaFlushAllocation");
+	}
+	return true;
+}
+
+bool createUniformResources() {
+	const auto& context = graphics::internal::context;
+	if (!createBuffer(nullptr, sizeof(SceneUniform), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+					  uniform_buffer, uniform_allocation, &uniform_mapped)) {
+		return false;
+	}
+	const VkDescriptorSetLayoutBinding binding = {
+		.binding = 0,
+		.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+		.descriptorCount = 1,
+		.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+	};
+	const VkDescriptorSetLayoutCreateInfo layout_info = {
+		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+		.bindingCount = 1,
+		.pBindings = &binding,
+	};
+	if (!checkResult(vkCreateDescriptorSetLayout(context.device, &layout_info, nullptr,
+												   &descriptor_layout), "vkCreateDescriptorSetLayout")) {
+		return false;
+	}
+	const VkDescriptorPoolSize pool_size = { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 };
+	const VkDescriptorPoolCreateInfo pool_info = {
+		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+		.maxSets = 1,
+		.poolSizeCount = 1,
+		.pPoolSizes = &pool_size,
+	};
+	if (!checkResult(vkCreateDescriptorPool(context.device, &pool_info, nullptr,
+											  &descriptor_pool), "vkCreateDescriptorPool")) {
+		return false;
+	}
+	const VkDescriptorSetAllocateInfo allocate_info = {
+		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+		.descriptorPool = descriptor_pool,
+		.descriptorSetCount = 1,
+		.pSetLayouts = &descriptor_layout,
+	};
+	if (!checkResult(vkAllocateDescriptorSets(context.device, &allocate_info, &descriptor_set),
+					 "vkAllocateDescriptorSets")) {
+		return false;
+	}
+	const VkDescriptorBufferInfo buffer_info = {
+		.buffer = uniform_buffer,
+		.offset = 0,
+		.range = sizeof(SceneUniform),
+	};
+	const VkWriteDescriptorSet write = {
+		.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		.dstSet = descriptor_set,
+		.dstBinding = 0,
+		.descriptorCount = 1,
+		.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+		.pBufferInfo = &buffer_info,
+	};
+	vkUpdateDescriptorSets(context.device, 1, &write, 0, nullptr);
+	return true;
 }
 
 bool loadShader(const char* path, VkShaderModule& module) {
@@ -165,12 +287,14 @@ bool createPipeline() {
 		  .offset = offsetof(Vertex, position) },
 		{ .location = 1, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT,
 		  .offset = offsetof(Vertex, color) },
+		{ .location = 2, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT,
+		  .offset = offsetof(Vertex, normal) },
 	};
 	const VkPipelineVertexInputStateCreateInfo vertex_input = {
 		.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
 		.vertexBindingDescriptionCount = 1,
 		.pVertexBindingDescriptions = &binding,
-		.vertexAttributeDescriptionCount = 2,
+		.vertexAttributeDescriptionCount = 3,
 		.pVertexAttributeDescriptions = attributes,
 	};
 	const VkPipelineInputAssemblyStateCreateInfo assembly = {
@@ -243,29 +367,19 @@ bool createPipeline() {
 
 bool initialize() {
 	const auto& context = graphics::internal::context;
-	VkPhysicalDeviceProperties properties{};
-	vkGetPhysicalDeviceProperties(context.physical_device, &properties);
-	static_assert(sizeof(glm::mat4) == 64);
-	if (properties.limits.maxPushConstantsSize < sizeof(glm::mat4)) {
-		std::cerr << "The device cannot hold the MVP push constant\n";
-		return false;
-	}
+	generateNormals();
 	if (!createBuffer(vertices.data(), sizeof(vertices), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
 					  vertex_buffer, vertex_allocation) ||
 		!createBuffer(indices.data(), sizeof(indices), VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-					  index_buffer, index_allocation)) {
+					  index_buffer, index_allocation) ||
+		!createUniformResources()) {
 		shutdown();
 		return false;
 	}
-	const VkPushConstantRange push_constant = {
-		.stageFlags = VK_SHADER_STAGE_VERTEX_BIT,
-		.offset = 0,
-		.size = sizeof(glm::mat4),
-	};
 	const VkPipelineLayoutCreateInfo layout_info = {
 		.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-		.pushConstantRangeCount = 1,
-		.pPushConstantRanges = &push_constant,
+		.setLayoutCount = 1,
+		.pSetLayouts = &descriptor_layout,
 	};
 	if (!checkResult(vkCreatePipelineLayout(context.device, &layout_info, nullptr,
 											   &pipeline_layout), "vkCreatePipelineLayout") ||
@@ -281,6 +395,11 @@ void shutdown() {
 	checkResult(vkQueueWaitIdle(context.graphics_queue), "vkQueueWaitIdle");
 	vkDestroyPipeline(context.device, pipeline, nullptr);
 	vkDestroyPipelineLayout(context.device, pipeline_layout, nullptr);
+	vkDestroyDescriptorPool(context.device, descriptor_pool, nullptr);
+	vkDestroyDescriptorSetLayout(context.device, descriptor_layout, nullptr);
+	if (uniform_buffer != VK_NULL_HANDLE) {
+		vmaDestroyBuffer(context.allocator, uniform_buffer, uniform_allocation);
+	}
 	if (index_buffer != VK_NULL_HANDLE) {
 		vmaDestroyBuffer(context.allocator, index_buffer, index_allocation);
 	}
@@ -291,23 +410,73 @@ void shutdown() {
 	pipeline_layout = VK_NULL_HANDLE;
 	index_buffer = vertex_buffer = VK_NULL_HANDLE;
 	index_allocation = vertex_allocation = nullptr;
+	uniform_buffer = VK_NULL_HANDLE;
+	uniform_allocation = nullptr;
+	uniform_mapped = nullptr;
+	descriptor_pool = VK_NULL_HANDLE;
+	descriptor_layout = VK_NULL_HANDLE;
+	descriptor_set = VK_NULL_HANDLE;
 }
 
 void update([[maybe_unused]] double time) {
 	ImGui::SetNextWindowPos(ImVec2(20, 20), ImGuiCond_FirstUseEver);
-	ImGui::SetNextWindowSize(ImVec2(350, 0), ImGuiCond_FirstUseEver);
-	ImGui::Begin("Lab 01 - Rectangular box");
+	ImGui::SetNextWindowSize(ImVec2(380, 620), ImGuiCond_FirstUseEver);
+	ImGui::Begin("Lab 02 - Camera and lighting");
 	ImGui::TextUnformatted("Variant 3: 2.0 x 1.5 x 1.0");
-	ImGui::Combo("Projection", &projection_type, "Perspective\0Orthographic\0");
-	ImGui::SliderFloat3("Position", &position.x, -2.0f, 2.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
-	ImGui::SliderFloat3("Rotation (deg)", &rotation_degrees.x, -180.0f, 180.0f,
-						"%.0f", ImGuiSliderFlags_AlwaysClamp);
-	ImGui::SliderFloat3("Scale", &scale.x, 0.2f, 2.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
-	if (ImGui::Button("Reset")) {
-		position = glm::vec3(0.0f);
-		rotation_degrees = glm::vec3(0.0f);
-		scale = glm::vec3(1.0f);
-		projection_type = 0;
+	if (ImGui::CollapsingHeader("Object", ImGuiTreeNodeFlags_DefaultOpen)) {
+		ImGui::SliderFloat3("Position", &position.x, -2.0f, 2.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		ImGui::SliderFloat3("Rotation (deg)", &rotation_degrees.x, -180.0f, 180.0f,
+							"%.0f", ImGuiSliderFlags_AlwaysClamp);
+		ImGui::SliderFloat3("Scale", &scale.x, 0.2f, 2.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		if (ImGui::Button("Reset")) {
+			position = glm::vec3(0.0f);
+			rotation_degrees = glm::vec3(0.0f);
+			scale = glm::vec3(1.0f);
+			projection_type = 0;
+		}
+	}
+	if (ImGui::CollapsingHeader("Camera", ImGuiTreeNodeFlags_DefaultOpen)) {
+		ImGui::Combo("Projection", &projection_type, "Perspective\0Orthographic\0");
+		ImGui::SliderFloat3("Camera position", &camera_position.x, -15.0f, 15.0f,
+							"%.2f", ImGuiSliderFlags_AlwaysClamp);
+		ImGui::SliderFloat("Yaw", &camera_yaw, -180.0f, 180.0f, "%.1f", ImGuiSliderFlags_AlwaysClamp);
+		ImGui::SliderFloat("Pitch", &camera_pitch, -89.0f, 89.0f, "%.1f", ImGuiSliderFlags_AlwaysClamp);
+		ImGui::BeginDisabled(projection_type != 0);
+		ImGui::SliderFloat("FOV", &camera_fov, 10.0f, 120.0f, "%.1f", ImGuiSliderFlags_AlwaysClamp);
+		ImGui::EndDisabled();
+		if (projection_type != 0) {
+			ImGui::SliderFloat("Ortho half height", &ortho_half_height, 0.5f, 8.0f,
+							   "%.2f", ImGuiSliderFlags_AlwaysClamp);
+			ImGui::TextDisabled("FOV is used only in Perspective");
+		}
+		if (ImGui::Button("Reset Camera")) {
+			camera_position = default_camera_position;
+			camera_yaw = default_yaw;
+			camera_pitch = default_pitch;
+			camera_fov = 45.0f;
+			ortho_half_height = 2.5f;
+		}
+	}
+	if (ImGui::CollapsingHeader("Directional light", ImGuiTreeNodeFlags_DefaultOpen)) {
+		ImGui::SliderFloat3("Direction", &light_direction.x, -1.0f, 1.0f,
+							"%.2f", ImGuiSliderFlags_AlwaysClamp);
+		ImGui::TextDisabled("Direction follows the light rays");
+		if (glm::dot(light_direction, light_direction) < 0.000001f) {
+			ImGui::TextDisabled("Zero direction uses (0, -1, 0)");
+		}
+		ImGui::ColorEdit3("Light color", &light_color.x);
+		ImGui::SliderFloat("Light intensity", &light_intensity, 0.0f, 3.0f, "%.2f",
+						   ImGuiSliderFlags_AlwaysClamp);
+	}
+	if (ImGui::CollapsingHeader("Material", ImGuiTreeNodeFlags_DefaultOpen)) {
+		ImGui::ColorEdit3("Albedo", &albedo.x);
+		ImGui::ColorEdit3("Specular color", &specular_color.x);
+		ImGui::SliderFloat("Shininess", &shininess, 1.0f, 128.0f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+	}
+	if (ImGui::CollapsingHeader("Ambient light", ImGuiTreeNodeFlags_DefaultOpen)) {
+		ImGui::ColorEdit3("Ambient color", &ambient_color.x);
+		ImGui::SliderFloat("Ambient intensity", &ambient_intensity, 0.0f, 1.0f,
+						   "%.2f", ImGuiSliderFlags_AlwaysClamp);
 	}
 	ImGui::End();
 }
@@ -322,20 +491,40 @@ void render(const graphics::internal::FrameData& fd) {
 	model = glm::rotate(model, glm::radians(rotation_degrees.y), glm::vec3(0, 1, 0));
 	model = glm::rotate(model, glm::radians(rotation_degrees.z), glm::vec3(0, 0, 1));
 	model = glm::scale(model, scale);
-	const glm::mat4 view = glm::lookAtRH(glm::vec3(4, 3, 5), glm::vec3(0), glm::vec3(0, 1, 0));
+	const float yaw = glm::radians(camera_yaw);
+	const float pitch = glm::radians(camera_pitch);
+	const glm::vec3 camera_direction(std::cos(pitch) * std::cos(yaw), std::sin(pitch),
+									 std::cos(pitch) * std::sin(yaw));
+	const glm::mat4 view = glm::lookAtRH(camera_position, camera_position + camera_direction,
+										  glm::vec3(0, 1, 0));
 
 	// ZO — глубина от 0 до 1.
 	glm::mat4 projection;
 	if (projection_type == 0) {
-		projection = glm::perspectiveRH_ZO(glm::radians(45.0f), aspect, 0.1f, 100.0f);
+		projection = glm::perspectiveRH_ZO(glm::radians(camera_fov), aspect, 0.1f, 100.0f);
 	} else {
-		const float half_height = 2.5f;
-		projection = glm::orthoRH_ZO(-half_height * aspect, half_height * aspect,
-									-half_height, half_height, 0.1f, 100.0f);
+		projection = glm::orthoRH_ZO(-ortho_half_height * aspect, ortho_half_height * aspect,
+									-ortho_half_height, ortho_half_height, 0.1f, 100.0f);
 	}
 	// Переворачиваем Y для Vulkan.
 	projection[1][1] *= -1.0f;
-	const glm::mat4 mvp = projection * view * model;
+	SceneUniform scene{};
+	scene.model = model;
+	scene.view_projection = projection * view;
+	// Нормаль не должна перекоситься от масштаба по разным осям.
+	scene.normal_matrix = glm::mat4(glm::transpose(glm::inverse(glm::mat3(model))));
+	scene.camera_position = glm::vec4(camera_position, 1.0f);
+	const float direction_length = glm::length(light_direction);
+	scene.light_direction = glm::vec4(direction_length > 0.001f ? light_direction / direction_length
+																 : glm::vec3(0, -1, 0), 0.0f);
+	scene.light_color_intensity = glm::vec4(light_color, light_intensity);
+	scene.ambient_color_intensity = glm::vec4(ambient_color, ambient_intensity);
+	scene.albedo = glm::vec4(albedo, 1.0f);
+	scene.specular_shininess = glm::vec4(specular_color, shininess);
+	// prepare() уже дождался GPU, теперь можно трогать общий UBO.
+	std::memcpy(uniform_mapped, &scene, sizeof(scene));
+	const bool uploaded = checkResult(vmaFlushAllocation(context.allocator, uniform_allocation,
+															 0, sizeof(scene)), "vmaFlushAllocation");
 
 	vkResetCommandBuffer(fd.command_buffer, 0);
 	const VkCommandBufferBeginInfo begin = {
@@ -366,13 +555,15 @@ void render(const graphics::internal::FrameData& fd) {
 	const VkRect2D scissor = { .extent = extent };
 	vkCmdSetViewport(fd.command_buffer, 0, 1, &viewport);
 	vkCmdSetScissor(fd.command_buffer, 0, 1, &scissor);
-	vkCmdBindPipeline(fd.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-	const VkDeviceSize offset = 0;
-	vkCmdBindVertexBuffers(fd.command_buffer, 0, 1, &vertex_buffer, &offset);
-	vkCmdBindIndexBuffer(fd.command_buffer, index_buffer, 0, VK_INDEX_TYPE_UINT16);
-	vkCmdPushConstants(fd.command_buffer, pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT,
-					   0, sizeof(mvp), &mvp);
-	vkCmdDrawIndexed(fd.command_buffer, static_cast<uint32_t>(indices.size()), 1, 0, 0, 0);
+	if (uploaded) {
+		vkCmdBindPipeline(fd.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+		const VkDeviceSize offset = 0;
+		vkCmdBindVertexBuffers(fd.command_buffer, 0, 1, &vertex_buffer, &offset);
+		vkCmdBindIndexBuffer(fd.command_buffer, index_buffer, 0, VK_INDEX_TYPE_UINT16);
+		vkCmdBindDescriptorSets(fd.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
+								0, 1, &descriptor_set, 0, nullptr);
+		vkCmdDrawIndexed(fd.command_buffer, static_cast<uint32_t>(indices.size()), 1, 0, 0, 0);
+	}
 	vkCmdEndRenderPass(fd.command_buffer);
 	vkEndCommandBuffer(fd.command_buffer);
 }
