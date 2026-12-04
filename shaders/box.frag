@@ -8,15 +8,18 @@ layout(std140, set = 0, binding = 0) uniform Scene {
     mat4 model;
     mat4 view_projection;
     mat4 normal_matrix;
+    mat4 light_view_projection;
     vec4 camera_position;
     vec4 light_direction;
     vec4 light_color_intensity;
     vec4 ambient_color_intensity;
     vec4 albedo;
     vec4 specular_shininess;
+    vec4 shadow_parameters;
 } scene;
 
 layout(set = 0, binding = 1) uniform sampler2D albedo_texture;
+layout(set = 0, binding = 2) uniform sampler2DShadow shadow_map;
 
 layout(location = 0) out vec4 out_color;
 
@@ -34,9 +37,22 @@ void main() {
         specular = pow(max(dot(N, H), 0.0), scene.specular_shininess.w);
     }
 
-    vec3 base_color = texture(albedo_texture, texture_uv).rgb * scene.albedo.rgb;
+    vec3 base_color = scene.albedo.rgb;
+    if (scene.albedo.w > 0.5) {
+        base_color *= texture(albedo_texture, texture_uv).rgb;
+    }
     vec3 ambient = scene.ambient_color_intensity.rgb * scene.ambient_color_intensity.w * base_color;
     vec3 direct = scene.light_color_intensity.rgb * scene.light_color_intensity.w *
                   (diffuse * base_color + specular * scene.specular_shininess.rgb);
-    out_color = vec4(clamp(ambient + direct, 0.0, 1.0), 1.0);
+    vec4 light_clip = scene.light_view_projection * vec4(world_position, 1.0);
+    vec3 light_ndc = light_clip.xyz / light_clip.w;
+    vec2 shadow_uv = light_ndc.xy * 0.5 + 0.5;
+    float visibility = 1.0;
+    if (all(greaterThanEqual(shadow_uv, vec2(0.0))) &&
+        all(lessThanEqual(shadow_uv, vec2(1.0))) &&
+        light_ndc.z >= 0.0 && light_ndc.z <= 1.0) {
+        // Z уже в диапазоне Vulkan 0..1, пересчитываем только XY.
+        visibility = texture(shadow_map, vec3(shadow_uv, light_ndc.z - scene.shadow_parameters.x));
+    }
+    out_color = vec4(clamp(ambient + visibility * direct, 0.0, 1.0), 1.0);
 }

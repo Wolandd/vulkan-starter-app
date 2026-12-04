@@ -8,12 +8,14 @@ layout(std140, set = 0, binding = 0) uniform Scene {
     mat4 model;
     mat4 view_projection;
     mat4 normal_matrix;
+    mat4 light_view_projection;
     vec4 camera_position;
     vec4 light_direction;
     vec4 light_color_intensity;
     vec4 ambient_color_intensity;
     vec4 albedo;
     vec4 specular_shininess;
+    vec4 shadow_parameters;
 } scene;
 
 layout(location = 0) out vec2 texture_uv;
