@@ -55,6 +55,13 @@ FetchContent_Declare(
 	GIT_SHALLOW TRUE
 )
 
+FetchContent_Declare(
+	stb_image
+	URL https://raw.githubusercontent.com/nothings/stb/1da9ade1e66195252114f5da497f244704a6c58d/stb_image.h
+	URL_HASH SHA256=dfc2aadda6295f67f677587773f25e5bf8c8ad427ed0db7c518525c91e72e020
+	DOWNLOAD_NO_EXTRACT TRUE
+)
+
 find_package(Vulkan REQUIRED)
 
 set(GLFW_LIBRARY_TYPE STATIC)
@@ -69,10 +76,12 @@ FetchContent_MakeAvailable(
 	VulkanMemoryAllocator
 	imgui
 	glm
+	stb_image
 )
 
 # VMA is header-only; diagnose our code, not its implementation headers.
 target_include_directories(${PROJECT_NAME} SYSTEM PRIVATE ${vulkanmemoryallocator_SOURCE_DIR}/include)
+target_include_directories(${PROJECT_NAME} SYSTEM PRIVATE ${stb_image_SOURCE_DIR})
 
 target_link_libraries(${PROJECT_NAME} PRIVATE
 	glfw

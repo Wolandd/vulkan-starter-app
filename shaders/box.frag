@@ -1,6 +1,6 @@
 #version 450
 
-layout(location = 0) in vec3 vertex_color;
+layout(location = 0) in vec2 texture_uv;
 layout(location = 1) in vec3 world_position;
 layout(location = 2) in vec3 world_normal;
 
@@ -15,6 +15,8 @@ layout(std140, set = 0, binding = 0) uniform Scene {
     vec4 albedo;
     vec4 specular_shininess;
 } scene;
+
+layout(set = 0, binding = 1) uniform sampler2D albedo_texture;
 
 layout(location = 0) out vec4 out_color;
 
@@ -32,7 +34,7 @@ void main() {
         specular = pow(max(dot(N, H), 0.0), scene.specular_shininess.w);
     }
 
-    vec3 base_color = vertex_color * scene.albedo.rgb;
+    vec3 base_color = texture(albedo_texture, texture_uv).rgb * scene.albedo.rgb;
     vec3 ambient = scene.ambient_color_intensity.rgb * scene.ambient_color_intensity.w * base_color;
     vec3 direct = scene.light_color_intensity.rgb * scene.light_color_intensity.w *
                   (diffuse * base_color + specular * scene.specular_shininess.rgb);
